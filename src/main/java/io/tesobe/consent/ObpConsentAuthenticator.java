@@ -5,7 +5,6 @@ import io.tesobe.config.OBPApiConfig;
 import io.tesobe.providers.OBPApiClient;
 import jakarta.ws.rs.core.MultivaluedMap;
 import jakarta.ws.rs.core.Response;
-import jakarta.ws.rs.core.UriBuilder;
 import org.jboss.logging.Logger;
 import org.keycloak.authentication.AuthenticationFlowContext;
 import org.keycloak.authentication.AuthenticationFlowError;
@@ -17,10 +16,15 @@ import org.keycloak.services.Urls;
 import org.keycloak.sessions.AuthenticationSessionModel;
 
 import java.net.URI;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 /**
  * Sends the PSU to OBP Portal to approve the consent named in the authorization request, the way
@@ -44,14 +48,33 @@ public class ObpConsentAuthenticator implements Authenticator {
     static final String NOTE_CONSENT_ID = "consent_id";
     static final String NOTE_CONSENT_REQUEST_ID = "obp_consent_request_id";
     private static final long CHALLENGE_LIFESPAN_SECONDS = 600;
+    private static final Pattern PLAIN_ID = Pattern.compile("[A-Za-z0-9._-]{1,128}");
 
-    private static OBPApiClient obpApiClient;
+    private static OBPApiClient sharedClient;
 
-    private static synchronized OBPApiClient obpApi() {
-        if (obpApiClient == null) {
-            obpApiClient = new OBPApiClient(OBPApiConfig.getInstance());
+    private static synchronized OBPApiClient sharedClient() {
+        if (sharedClient == null) {
+            sharedClient = new OBPApiClient(OBPApiConfig.getInstance());
         }
-        return obpApiClient;
+        return sharedClient;
+    }
+
+    private final Supplier<OBPApiClient> obpApi;
+    private final Supplier<String> authUserProvider;
+    private final Supplier<String> portalBaseUrl;
+
+    public ObpConsentAuthenticator() {
+        this(ObpConsentAuthenticator::sharedClient,
+                () -> OBPApiConfig.getInstance().getAuthUserProvider(),
+                ObpConsentAuthenticator::portalBaseUrlFromEnvironment);
+    }
+
+    /** Lets tests give the authenticator its OBP-API client, OBP_AUTHUSER_PROVIDER and Portal address. */
+    ObpConsentAuthenticator(Supplier<OBPApiClient> obpApi, Supplier<String> authUserProvider,
+                            Supplier<String> portalBaseUrl) {
+        this.obpApi = obpApi;
+        this.authUserProvider = authUserProvider;
+        this.portalBaseUrl = portalBaseUrl;
     }
 
     @Override
@@ -65,6 +88,10 @@ public class ObpConsentAuthenticator implements Authenticator {
             context.attempted();
             return;
         }
+        if (!isPlainId(ukConsent ? consentId : consentRequestId)) {
+            refuse(context, "the consent id or consent request id has characters an OBP id never has");
+            return;
+        }
         String bankId = Objects.toString(authSession.getClientNote("client_request_param_bank_id"), "");
 
         String challenge = UUID.randomUUID().toString();
@@ -74,19 +101,49 @@ public class ObpConsentAuthenticator implements Authenticator {
         context.getSession().singleUseObjects().put(CHALLENGE_KEY_PREFIX + challenge, CHALLENGE_LIFESPAN_SECONDS, stored);
 
         String returnUrl = issuer(context.getSession(), context.getRealm()) + "/consent-callback?challenge=" + challenge;
-        UriBuilder portalUrl = UriBuilder.fromUri(portalBaseUrl()).path("login/keycloak");
+        Map<String, String> query = new LinkedHashMap<>();
         if (ukConsent) {
             // The UK consent exists already; Portal authorises it.
-            portalUrl.queryParam("consent_id", consentId).queryParam("api_standard", "UKOpenBanking");
+            query.put("consent_id", consentId);
+            query.put("api_standard", "UKOpenBanking");
             log.infof("Sending the PSU to Portal to approve consent %s", consentId);
         } else {
             // OBP and VRP: the consent request exists; Portal creates the consent when the PSU approves it.
             authSession.setAuthNote(NOTE_CONSENT_REQUEST_ID, consentRequestId);
-            portalUrl.queryParam("consent_request_id", consentRequestId);
+            query.put("consent_request_id", consentRequestId);
             log.infof("Sending the PSU to Portal to answer consent request %s", consentRequestId);
         }
-        URI portal = portalUrl.queryParam("bank_id", bankId).queryParam("oidc_return_url", returnUrl).build();
-        context.challenge(Response.seeOther(portal).build());
+        query.put("bank_id", bankId);
+        query.put("oidc_return_url", returnUrl);
+        String portal = withQuery(portalBaseUrl.get().replaceAll("/+$", "") + "/login/keycloak", query);
+        context.challenge(Response.seeOther(URI.create(portal)).build());
+    }
+
+    /**
+     * Whether a consent id, consent request id or challenge has only the characters OBP ids have. OBP-API makes
+     * these ids as UUIDs. Refusing anything else up front keeps a value such as "{x}" out of the URLs built here.
+     */
+    static boolean isPlainId(String value) {
+        return value != null && PLAIN_ID.matcher(value).matches();
+    }
+
+    /**
+     * Adds query parameters to a URL, each value percent-encoded. This does not use the JAX-RS UriBuilder, which
+     * reads "{...}" in a value as a template and fails when nothing fills it in.
+     */
+    static String withQuery(String url, Map<String, String> params) {
+        StringBuilder out = new StringBuilder(url);
+        char separator = url.contains("?") ? '&' : '?';
+        for (Map.Entry<String, String> param : params.entrySet()) {
+            if (param.getValue() == null) continue;
+            out.append(separator).append(encode(param.getKey())).append('=').append(encode(param.getValue()));
+            separator = '&';
+        }
+        return out.toString();
+    }
+
+    private static String encode(String value) {
+        return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
     @Override
@@ -111,12 +168,16 @@ public class ObpConsentAuthenticator implements Authenticator {
             refuse(context, "the consent callback names no consent");
             return;
         }
+        if (!isPlainId(requested)) {
+            refuse(context, "the consent id has characters an OBP id never has");
+            return;
+        }
         if (!"ACCEPTED".equals(status)) {
             refuse(context, "the PSU did not approve the consent (" + status + ")");
             return;
         }
 
-        JsonNode consent = obpApi().getOidcConsent(requested);
+        JsonNode consent = obpApi.get().getOidcConsent(requested);
         if (consent == null) {
             refuse(context, "the consent cannot be read from OBP-API");
             return;
@@ -168,7 +229,7 @@ public class ObpConsentAuthenticator implements Authenticator {
         return Urls.realmIssuer(session.getContext().getUri().getBaseUri(), realm.getName());
     }
 
-    private static String portalBaseUrl() {
+    private static String portalBaseUrlFromEnvironment() {
         String url = System.getenv("OBP_PORTAL_URL");
         return url == null || url.isBlank() ? "http://localhost:5174" : url;
     }
