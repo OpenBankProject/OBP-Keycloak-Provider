@@ -319,6 +319,27 @@ public class OBPApiClient {
     }
 
     /**
+     * Reads a consent as an OIDC provider sees it. Requires CanGetOidcConsent.
+     * Returns null when the consent cannot be read, so the caller refuses rather than guesses.
+     */
+    public JsonNode getOidcConsent(String consentId) {
+        try {
+            HttpResponse<String> resp = callWithRetry(
+                "GET", "/obp/v7.0.0/oidc/consents/" + encode(consentId), null);
+            if (resp != null && resp.statusCode() == 200) {
+                return mapper.readTree(resp.body());
+            }
+            log.warnf("getOidcConsent('%s') returned HTTP %s %s", consentId,
+                resp != null ? resp.statusCode() : "null", resp != null ? resp.body() : "");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            log.error("Error getting OIDC consent: " + consentId, e);
+        }
+        return null;
+    }
+
+    /**
      * Lists available providers. Requires CanGetProviders role (optional).
      */
     public List<String> getProviders() {
