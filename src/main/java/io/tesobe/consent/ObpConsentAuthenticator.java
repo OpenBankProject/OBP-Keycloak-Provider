@@ -14,6 +14,7 @@ import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
 import org.keycloak.services.Urls;
 import org.keycloak.sessions.AuthenticationSessionModel;
+import org.keycloak.storage.StorageId;
 
 import java.net.URI;
 import java.net.URLEncoder;
@@ -203,16 +204,35 @@ public class ObpConsentAuthenticator implements Authenticator {
             return;
         }
         String username = text(consent, "username");
-        UserModel user = username == null ? null
-                : context.getSession().users().getUserByUsername(context.getRealm(), username);
+        String provider = text(consent, "provider");
+        if (!Objects.equals(authUserProvider.get(), provider)) {
+            refuse(context, "the PSU on the consent comes from provider " + provider
+                    + ", not from OBP_AUTHUSER_PROVIDER");
+            return;
+        }
+        UserModel user = findPsu(context, username, text(consent, "user_id"));
         if (user == null) {
-            refuse(context, "the PSU named on the consent is not a user of this realm");
+            refuse(context, "the PSU named on the consent is not a user this provider federates");
             return;
         }
         context.setUser(user);
         authSession.setUserSessionNote(NOTE_CONSENT_ID, requested);
         log.infof("Consent %s approved by %s", requested, username);
         context.success();
+    }
+
+    /**
+     * Finds the PSU OBP-API names on the consent. A username is unique only within one provider, and Keycloak
+     * looks at its own local users before federated ones. So the user found by username must be a federated user
+     * whose external id is the consent's user_id. This provider's federated users have the Keycloak id
+     * "f:{component id}:{OBP user_id}".
+     */
+    private static UserModel findPsu(AuthenticationFlowContext context, String username, String userId) {
+        if (username == null || userId == null || userId.isBlank()) return null;
+        UserModel user = context.getSession().users().getUserByUsername(context.getRealm(), username);
+        if (user == null || user.getId() == null) return null;
+        if (StorageId.isLocalStorage(user.getId())) return null;
+        return userId.equals(StorageId.externalId(user.getId())) ? user : null;
     }
 
     private static void refuse(AuthenticationFlowContext context, String reason) {

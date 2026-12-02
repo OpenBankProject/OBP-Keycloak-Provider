@@ -132,6 +132,8 @@
     "consent_request_id",
     "client_id",
     "username",
+    "provider",
+    "user_id",
     "consumer_azp",
     "consumer_iss"
    ],
