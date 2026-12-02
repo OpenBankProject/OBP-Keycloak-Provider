@@ -28,7 +28,7 @@ public class ObpConsentAuthenticatorFactory implements AuthenticatorFactory {
 
     @Override
     public String getHelpText() {
-        return "When the request names a consent_id, the PSU approves it on OBP Portal and is logged in as the PSU OBP-API names on the consent.";
+        return "When the request names a consent_id or consent_request_id, the PSU approves the consent on OBP Portal and is logged in as the PSU OBP-API names on it. Put this execution before Cookie.";
     }
 
     @Override

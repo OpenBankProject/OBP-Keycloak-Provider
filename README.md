@@ -9,7 +9,7 @@ Keycloak User Storage SPI that authenticates users via the **OBP REST API** inst
 3. Credential verification: `POST /obp/v6.0.0/users/verify-credentials` (username + password + provider)
 4. Only users whose OBP `provider` field matches `OBP_AUTHUSER_PROVIDER` are accepted
 
-Required roles on the OBP admin account: `CanGetAnyUser`, `CanVerifyUserCredentials`, `CanGetOidcClient`, and for client storage `CanVerifyOidcClient`
+Required roles on the OBP admin account: `CanGetAnyUser`, `CanVerifyUserCredentials`, `CanGetOidcClient`, for client storage `CanVerifyOidcClient`, and for consent approval `CanGetOidcConsent`
 
 ## Clients from OBP (client storage)
 
@@ -29,6 +29,23 @@ POST /admin/realms/{realm}/components
 ```
 
 Not supported yet for clients from OBP: public clients (no secret), service accounts (client credentials grant: use a client stored in Keycloak itself for an application acting as itself), and client-specific mappers or roles.
+
+## Consent approval through OBP Portal
+
+The same jar has an authenticator, "OBP consent approval (Portal)", for UK, OBP and OBP VRP consents. It runs when the authorization request has `consent_id` (UK) or `consent_request_id` (OBP and VRP). It sends the PSU (the bank customer) to OBP Portal to approve the consent. Portal sends the browser back to `{issuer}/consent-callback`, and the authenticator then reads the consent from OBP-API with `GET /obp/v7.0.0/oidc/consents/{CONSENT_ID}`. This needs the `CanGetOidcConsent` role on the OBP admin account. Set `OBP_PORTAL_URL` to Portal's address (default: `http://localhost:5174`).
+
+The login succeeds only when all of these are true:
+
+1. OBP-API says the consent belongs to the client and is approved: `AUTHORISED` for UK, `ACCEPTED` or `AUTHORISED` for OBP and VRP.
+2. A UK consent was still waiting for the PSU (`AWAITINGAUTHORISATION`) when the login started.
+3. An OBP or VRP consent came from the consent request in the authorization request. A consent request can start an approval in one browser only.
+4. The consent has not logged a PSU in before. Keycloak remembers used consents and started consent requests for 30 days, in its cache.
+5. The PSU is the user OBP-API names on the consent: a user of `OBP_AUTHUSER_PROVIDER` with the consent's `user_id`, found through this provider. A local Keycloak user with the same username does not count.
+
+Set it up in the realm's browser flow:
+
+- Add the "OBP consent approval (Portal)" execution as an Alternative, and put it **first, before Cookie**. If Cookie runs first, a PSU who already has a Keycloak session is logged in without approving the consent. Without `consent_id` or `consent_request_id` in the request, the authenticator steps aside and the next execution (Cookie, then the login form) runs.
+- The authenticator keeps the consent id in the session of the client that asked for it, not in the SSO user session that every client shares. To put it in tokens as the `consent_id` claim, add the "OBP consent id" mapper to that client or to a client scope it uses. Keycloak's own "User session note" mapper cannot read it.
 
 ## Requirements
 

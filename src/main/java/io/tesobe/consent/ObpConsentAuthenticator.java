@@ -315,7 +315,10 @@ public class ObpConsentAuthenticator implements Authenticator {
             return;
         }
         context.setUser(user);
-        authSession.setUserSessionNote(NOTE_CONSENT_ID, requested);
+        // A client note, not a user session note: the SSO user session is shared by every client the PSU logs
+        // in to, and the consent belongs to this client only. Keycloak copies the note into this client's session
+        // and clears the client session's notes when the client logs in again. ObpConsentIdMapper puts it in tokens.
+        authSession.setClientNote(NOTE_CONSENT_ID, requested);
         log.infof("Consent %s approved by %s", requested, username);
         context.success();
     }
