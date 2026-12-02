@@ -2,11 +2,11 @@
  "about": "Written by obp-api-contract/snapshot.py; do not edit by hand.",
  "obp_api": {
   "https://k8s.openbankproject.com": {
-   "version": "v6.0.0",
+   "version": "v7.0.0",
    "git_commit": "474d4bcc554f1d8e9516e12d85be121d92410aa5"
   }
  },
- "taken_at": "2026-11-19T22:01:14Z",
+ "taken_at": "2026-12-02T12:12:46Z",
  "endpoints": [
   {
    "verb": "POST",
@@ -183,6 +183,23 @@
     "redirect_uris",
     "redirect_uris[]",
     "valid"
+   ]
+  },
+  {
+   "verb": "GET",
+   "path": "/obp/v7.0.0/oidc/consents/CONSENT_ID",
+   "docs_from": "https://k8s.openbankproject.com",
+   "operation_id": "OBPv7.0.0-getOidcConsent",
+   "documented_path": "/obp/v7.0.0/oidc/consents/CONSENT_ID",
+   "fields": [
+    "client_id",
+    "consent_id",
+    "consent_request_id",
+    "consumer_id",
+    "provider",
+    "status",
+    "user_id",
+    "username"
    ]
   },
   {
