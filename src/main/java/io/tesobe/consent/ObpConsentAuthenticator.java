@@ -1,6 +1,7 @@
 package io.tesobe.consent;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.tesobe.config.OBPApiConfig;
 import io.tesobe.providers.OBPApiClient;
 import jakarta.ws.rs.core.MultivaluedMap;
@@ -11,6 +12,7 @@ import org.keycloak.authentication.AuthenticationFlowError;
 import org.keycloak.authentication.Authenticator;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.RealmModel;
+import org.keycloak.models.SingleUseObjectProvider;
 import org.keycloak.models.UserModel;
 import org.keycloak.services.Urls;
 import org.keycloak.sessions.AuthenticationSessionModel;
@@ -37,8 +39,14 @@ import java.util.regex.Pattern;
  * {issuer}/consent-callback?challenge=..., the one return address it trusts for a provider;
  * {@link ConsentCallbackResourceProviderFactory} serves that path and forwards the browser to this
  * flow's action URL. Nothing that comes back through the browser is trusted: the consent is read
- * from OBP-API, which must say it is AUTHORISED and lodged by this client, and the PSU is the user
+ * from OBP-API, which must say it is approved and lodged by this client, and the PSU is the user
  * OBP-API names on it.
+ *
+ * The approval must also belong to this login. A UK consent must still wait for the PSU when the login
+ * starts. An OBP or VRP consent request can start an approval in one browser only. A consent logs a PSU
+ * in once. These rules need no change to OBP-API. They do not cover a PSU who approves a consent on a
+ * Portal link that someone else made; closing that needs Portal or OBP-API to tie the approval to the
+ * challenge.
  */
 public class ObpConsentAuthenticator implements Authenticator {
 
@@ -48,7 +56,16 @@ public class ObpConsentAuthenticator implements Authenticator {
     static final String NOTE_CHALLENGE = "obp_consent_challenge";
     static final String NOTE_CONSENT_ID = "consent_id";
     static final String NOTE_CONSENT_REQUEST_ID = "obp_consent_request_id";
+    static final String NOTE_UK_CONSENT_WAITING = "obp_uk_consent_waiting";
+    static final String CONSENT_REQUEST_KEY_PREFIX = "obp-consent-request:";
+    static final String CONSENT_USED_KEY_PREFIX = "obp-consent-used:";
+    static final String UK_WAITING_STATUS = "AWAITINGAUTHORISATION";
+    /** OBP-API's error code for "user not found by user id". */
+    static final String NO_PSU_YET_ERROR = "OBP-20057";
     private static final long CHALLENGE_LIFESPAN_SECONDS = 600;
+    /** How long Keycloak remembers that a consent request was started, or that a consent logged a PSU in: 30 days. */
+    static final long USE_LIFESPAN_SECONDS = 30L * 24 * 60 * 60;
+    private static final ObjectMapper JSON = new ObjectMapper();
     private static final Pattern PLAIN_ID = Pattern.compile("[A-Za-z0-9._-]{1,128}");
 
     private static OBPApiClient sharedClient;
@@ -94,6 +111,20 @@ public class ObpConsentAuthenticator implements Authenticator {
             return;
         }
         String bankId = Objects.toString(authSession.getClientNote("client_request_param_bank_id"), "");
+        String clientId = authSession.getClient().getClientId();
+        String issuer = issuer(context.getSession(), context.getRealm());
+        if (ukConsent) {
+            String problem = ukConsentNotWaiting(consentId, clientId, issuer);
+            if (problem != null) {
+                refuse(context, problem);
+                return;
+            }
+            authSession.setAuthNote(NOTE_UK_CONSENT_WAITING, consentId);
+        } else if (!claimConsentRequest(context.getSession().singleUseObjects(), consentRequestId,
+                authSession.getParentSession().getId())) {
+            refuse(context, "consent request " + consentRequestId + " already started an approval in another browser");
+            return;
+        }
 
         String challenge = UUID.randomUUID().toString();
         authSession.setAuthNote(NOTE_CHALLENGE, challenge);
@@ -101,7 +132,7 @@ public class ObpConsentAuthenticator implements Authenticator {
         stored.put("actionUrl", context.getActionUrl(context.generateAccessCode()).toString());
         context.getSession().singleUseObjects().put(CHALLENGE_KEY_PREFIX + challenge, CHALLENGE_LIFESPAN_SECONDS, stored);
 
-        String returnUrl = issuer(context.getSession(), context.getRealm()) + "/consent-callback?challenge=" + challenge;
+        String returnUrl = issuer + "/consent-callback?challenge=" + challenge;
         Map<String, String> query = new LinkedHashMap<>();
         if (ukConsent) {
             // The UK consent exists already; Portal authorises it.
@@ -118,6 +149,66 @@ public class ObpConsentAuthenticator implements Authenticator {
         query.put("oidc_return_url", returnUrl);
         String portal = withQuery(portalBaseUrl.get().replaceAll("/+$", "") + "/login/keycloak", query);
         context.challenge(Response.seeOther(URI.create(portal)).build());
+    }
+
+    /**
+     * Checks that a UK consent is still waiting for the PSU when this login starts. Returns why it is not, or null.
+     *
+     * The callback from Portal is a plain browser request, so it cannot prove that the PSU approved the consent
+     * in this login. What this login can check is that the consent changes from waiting to AUTHORISED while the
+     * login runs. A consent that is AUTHORISED already, or that belongs to another client, is refused here.
+     *
+     * A UK consent the TPP made with client credentials names no PSU yet. OBP-API then answers the lookup with
+     * OBP-20057 (user not found by user id) instead of the consent. That answer still means the consent exists
+     * and is waiting, because OBP-API sets the user when the PSU authorises the consent. The client is then
+     * checked in {@link #action}, once OBP-API can return the consent.
+     */
+    private String ukConsentNotWaiting(String consentId, String clientId, String issuer) {
+        OBPApiClient.OidcConsentAnswer answer = obpApi.get().fetchOidcConsent(consentId);
+        if (answer == null) {
+            return "OBP-API did not answer about consent " + consentId;
+        }
+        if (answer.status() != 200) {
+            boolean noPsuYet = answer.body() != null && answer.body().contains(NO_PSU_YET_ERROR);
+            return noPsuYet ? null
+                    : "OBP-API cannot return consent " + consentId + " (HTTP " + answer.status() + ")";
+        }
+        JsonNode consent;
+        try {
+            consent = JSON.readTree(answer.body());
+        } catch (Exception e) {
+            return "OBP-API sent consent " + consentId + " in a form that is not JSON";
+        }
+        if (!lodgedBy(consent, clientId, issuer)) {
+            return "the consent was not lodged by client " + clientId;
+        }
+        String status = text(consent, "status");
+        if (!UK_WAITING_STATUS.equalsIgnoreCase(status)) {
+            return "the consent is " + status + ", not " + UK_WAITING_STATUS;
+        }
+        return null;
+    }
+
+    /**
+     * Lets one browser, and only one, start the approval of an OBP or VRP consent request. Returns false when
+     * another browser has started it already.
+     *
+     * OBP-API makes at most one consent from a consent request, and the lookup this provider can use does not
+     * say when a consent was made. So a consent that already exists cannot be told apart from one Portal makes in
+     * this login. Claiming the consent request for one browser stops another browser (for example the TPP's)
+     * from starting its own login and finishing it with a consent the PSU approved elsewhere. The same browser
+     * may start again, for example after the PSU reloads the page. The claim lasts {@link #USE_LIFESPAN_SECONDS}.
+     */
+    static boolean claimConsentRequest(SingleUseObjectProvider store, String consentRequestId, String browser) {
+        String key = CONSENT_REQUEST_KEY_PREFIX + consentRequestId;
+        if (store.putIfAbsent(key, USE_LIFESPAN_SECONDS)) {
+            Map<String, String> owner = new HashMap<>();
+            owner.put("browser", browser);
+            store.put(key + ":browser", USE_LIFESPAN_SECONDS, owner);
+            return true;
+        }
+        Map<String, String> owner = store.get(key + ":browser");
+        return owner != null && browser.equals(owner.get("browser"));
     }
 
     /**
@@ -177,6 +268,10 @@ public class ObpConsentAuthenticator implements Authenticator {
             refuse(context, "the PSU did not approve the consent (" + status + ")");
             return;
         }
+        if (consentRequestId == null && !requested.equals(authSession.getAuthNote(NOTE_UK_CONSENT_WAITING))) {
+            refuse(context, "this login did not see consent " + requested + " waiting for the PSU");
+            return;
+        }
 
         JsonNode consent = obpApi.get().getOidcConsent(requested);
         if (consent == null) {
@@ -185,9 +280,7 @@ public class ObpConsentAuthenticator implements Authenticator {
         }
         String clientId = context.getAuthenticationSession().getClient().getClientId();
         String issuer = issuer(context.getSession(), context.getRealm());
-        boolean ownClient = clientId.equals(text(consent, "client_id"))
-                || (clientId.equals(text(consent, "consumer_azp")) && issuer.equals(text(consent, "consumer_iss")));
-        if (!ownClient) {
+        if (!lodgedBy(consent, clientId, issuer)) {
             refuse(context, "the consent was not lodged by client " + clientId);
             return;
         }
@@ -215,6 +308,12 @@ public class ObpConsentAuthenticator implements Authenticator {
             refuse(context, "the PSU named on the consent is not a user this provider federates");
             return;
         }
+        // A consent logs a PSU in once. This is checked last, so a refused callback does not use the consent up.
+        if (!context.getSession().singleUseObjects().putIfAbsent(CONSENT_USED_KEY_PREFIX + requested,
+                USE_LIFESPAN_SECONDS)) {
+            refuse(context, "consent " + requested + " has already been used to log in");
+            return;
+        }
         context.setUser(user);
         authSession.setUserSessionNote(NOTE_CONSENT_ID, requested);
         log.infof("Consent %s approved by %s", requested, username);
@@ -233,6 +332,12 @@ public class ObpConsentAuthenticator implements Authenticator {
         if (user == null || user.getId() == null) return null;
         if (StorageId.isLocalStorage(user.getId())) return null;
         return userId.equals(StorageId.externalId(user.getId())) ? user : null;
+    }
+
+    /** Whether the consent belongs to this client, by OBP Consumer key or by the token's azp and iss. */
+    private static boolean lodgedBy(JsonNode consent, String clientId, String issuer) {
+        return clientId.equals(text(consent, "client_id"))
+                || (clientId.equals(text(consent, "consumer_azp")) && issuer.equals(text(consent, "consumer_iss")));
     }
 
     private static void refuse(AuthenticationFlowContext context, String reason) {
