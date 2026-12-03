@@ -121,6 +121,30 @@
   },
   {
    "verb": "GET",
+   "path": "/obp/v7.0.0/oidc/consents/CONSENT_ID",
+   "source": "src/main/java/io/tesobe/providers/OBPApiClient.java",
+   "needles": [
+    "\"/obp/v7.0.0/oidc/consents/\""
+   ],
+   "reads": [
+    "consent_id",
+    "status",
+    "consent_request_id",
+    "client_id",
+    "username",
+    "provider",
+    "user_id",
+    "consumer_azp",
+    "consumer_iss"
+   ],
+   "note": "Lets the consent authenticator check that the consent the PSU approved in Portal belongs to the consent request and is approved. Needs the CanGetOidcConsent role. consumer_azp and consumer_iss are not in every OBP-API's resource docs yet; the authenticator also matches on client_id.",
+   "undocumented_fields": [
+    "consumer_azp",
+    "consumer_iss"
+   ]
+  },
+  {
+   "verb": "GET",
    "path": "/obp/v6.0.0/providers",
    "source": "src/main/java/io/tesobe/providers/OBPApiClient.java",
    "needles": [

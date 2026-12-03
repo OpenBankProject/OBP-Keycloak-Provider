@@ -103,6 +103,13 @@
       <version>5.1.1</version>
       <scope>test</scope>
     </dependency>
+    <!-- A JAX-RS implementation for unit tests, so UriBuilder and Response work outside Keycloak -->
+    <dependency>
+      <groupId>org.jboss.resteasy</groupId>
+      <artifactId>resteasy-core</artifactId>
+      <version>6.2.16.Final</version>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
 
   <build>
